@@ -1,0 +1,124 @@
+# One file drives both the routing (LiteLLM) and the Claude Code /model picker.
+#
+# Per entry:
+#   model_name      The name Claude Code asks for. Claude models MUST start with "claude-".
+#   litellm_params  Where LiteLLM sends it. Provider list: https://docs.litellm.ai/docs/providers
+#   picker          Only read by gateway.py (stripped before LiteLLM sees the file):
+#     show          false = routable but not listed (use for models already pinned to Opus/Sonnet/Haiku)
+#     display_name  Name in the picker
+#     description   Second line in the picker
+#     context_1m    true = add the [1m] suffix so Claude Code uses a 1M-token window.
+#                   Only set it for models that really accept 1M tokens.
+#
+# Keys come from .env (os.environ/NAME). After editing, restart the gateway and Claude Code.
+
+model_list:
+  # ---------- Claude (ANTHROPIC_API_KEY) ----------
+  # These three are what "Opus", "Sonnet" and "Haiku" in the picker point at
+  # (set by configure.py), so they are hidden here to avoid duplicate entries.
+  # - model_name: claude-opus-5-5
+  #   litellm_params:
+  #     model: anthropic/claude-opus-5-5
+  #     api_key: os.environ/ANTHROPIC_API_KEY
+  #   picker:
+  #     show: false
+
+  # - model_name: claude-sonnet-5-5
+  #   litellm_params:
+  #     model: anthropic/claude-sonnet-5-5
+  #     api_key: os.environ/ANTHROPIC_API_KEY
+  #   picker:
+  #     show: false
+
+  # - model_name: claude-haiku-5-5
+  #   litellm_params:
+  #     model: anthropic/claude-haiku-5-5
+  #     api_key: os.environ/ANTHROPIC_API_KEY
+  #   picker:
+  #     show: false
+
+  # # Extra Claude entries, like "Sonnet 5.6" in the work picker.
+  # - model_name: claude-sonnet-5-6
+  #   litellm_params:
+  #     model: anthropic/claude-sonnet-5-6
+  #     api_key: os.environ/ANTHROPIC_API_KEY
+  #   picker:
+  #     display_name: Sonnet 5.6
+  #     description: Sonnet 5.6 with 1M context · Newest Sonnet
+  #     context_1m: true
+
+  # - model_name: claude-opus-5-6
+  #   litellm_params:
+  #     model: anthropic/claude-opus-5-6
+  #     api_key: os.environ/ANTHROPIC_API_KEY
+  #   picker:
+  #     display_name: Opus 5.6
+  #     description: Newest Opus
+  #     context_1m: false   # set true if your account gets 1M context on it
+
+  # ---------- Gemini (GEMINI_API_KEY) ----------
+  # Model IDs change often; check https://ai.google.dev/gemini-api/docs/models
+  - model_name: gemini-2.5-pro
+    litellm_params:
+      model: gemini/gemini-2.5-pro
+      api_key: os.environ/GEMINI_API_KEY
+    picker:
+      display_name: Gemini 2.5 Pro
+      description: Google · 1M context
+      context_1m: true
+
+  - model_name: gemini-2.5-flash
+    litellm_params:
+      model: gemini/gemini-2.5-flash
+      api_key: os.environ/GEMINI_API_KEY
+    picker:
+      display_name: Gemini 2.5 Flash
+      description: Google · fast and cheap · 1M context
+      context_1m: true
+  
+  - model_name: gemini-3.1-pro-preview
+    litellm_params:
+      model: gemini/gemini-3.1-pro-preview
+      api_key: os.environ/GEMINI_API_KEY
+    picker:
+      display_name: Gemini 3.1 Pro Preview
+      description: Google · 1M context
+      context_1m: true
+
+  # ---------- Local (Ollama on this machine) ----------
+  # Pull first:  ollama pull qwen3-coder:30b
+  # Pick a model that supports tool calling, and give Ollama a big context
+  # window (see README) or Claude Code's prompt gets cut off.
+  # - model_name: qwen3-coder-local
+  #   litellm_params:
+  #     model: ollama_chat/qwen3-coder:30b
+  #     api_base: os.environ/OLLAMA_API_BASE
+  #   picker:
+  #     display_name: Qwen3 Coder (local)
+  #     description: Ollama on this machine · free · private
+
+  # ---------- Optional: many more models with one key (OPENROUTER_API_KEY) ----------
+  # Uncomment to get Kimi / GLM like the work picker. Check exact IDs at https://openrouter.ai/models
+  # - model_name: kimi
+  #   litellm_params:
+  #     model: openrouter/moonshotai/kimi-k2
+  #     api_key: os.environ/OPENROUTER_API_KEY
+  #   picker:
+  #     display_name: Kimi
+  #     description: Moonshot via OpenRouter
+  #
+  # - model_name: glm
+  #   litellm_params:
+  #     model: openrouter/z-ai/glm-4.6
+  #     api_key: os.environ/OPENROUTER_API_KEY
+  #   picker:
+  #     display_name: GLM
+  #     description: Zhipu via OpenRouter
+
+litellm_settings:
+  # Claude Code sends Claude-only options (thinking, cache control, betas);
+  # drop the ones another provider doesn't support instead of failing.
+  drop_params: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

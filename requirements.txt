@@ -1,0 +1,3 @@
+# LiteLLM proxy does the provider translation (Anthropic, Gemini, Ollama, OpenRouter, ...).
+litellm[proxy]
+pyyaml
