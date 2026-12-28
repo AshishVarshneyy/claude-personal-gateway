@@ -66,24 +66,6 @@ Then restart Claude Code (or reload the VS Code window) and run `/model`.
 
 
 
-## Set the master key
-
-If `configure.py` asks you to set `LITELLM_MASTER_KEY`, generate a random key (this copies it to your clipboard):
-
-```powershell
-$key = "sk-" + [guid]::NewGuid().ToString("N") + [guid]::NewGuid().ToString("N")
-$key | Set-Clipboard
-```
-
-Open `.env` with `notepad .env` and set:
-
-```
-LITELLM_MASTER_KEY=sk-your-generated-key
-```
-
-Save the file, then run `.\setup.ps1` again. Keep the key private and do not commit `.env` to Git.
-
-
 A provider without a key only fails when you pick one of its models.
 
 ## Adding or removing models
