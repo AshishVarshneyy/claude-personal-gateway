@@ -7,7 +7,7 @@ The extra models can be Claude, Gemini, local models via Ollama, or anything
 LiteLLM supports.
 
 ```
-Claude Code (CLI / VS Code) ──> gateway.py :4000 ──> LiteLLM :4001 ──> Anthropic / Gemini / Ollama / OpenRouter …
+Claude Code (CLI / VS Code) â”€â”€> gateway.py :4000 â”€â”€> LiteLLM :4001 â”€â”€> Anthropic / Gemini / Ollama / OpenRouter â€¦
 ```
 
 At work, Claude Code runs behind a company model gateway on a local port. Claude
@@ -58,13 +58,11 @@ Then restart Claude Code (or reload the VS Code window) and run `/model`.
 
 | Variable | For | Get it |
 |---|---|---|
-| `LITELLM_MASTER_KEY` | Claude Code → your gateway (setup generates it) | Set the master key |
+| `LITELLM_MASTER_KEY` | Claude Code â†’ your gateway (setup generates it) | â€” |
 | `ANTHROPIC_API_KEY` | Claude models | console.anthropic.com/settings/keys |
 | `GEMINI_API_KEY` | Gemini models | aistudio.google.com/apikey |
 | `OPENROUTER_API_KEY` | optional: Kimi, GLM, many more | openrouter.ai/keys |
 | `OLLAMA_API_BASE` | local models | default `http://localhost:11434` |
-
-
 
 A provider without a key only fails when you pick one of its models.
 
@@ -79,7 +77,7 @@ Edit `config.yaml`, then restart the gateway and Claude Code. Each entry looks l
     api_key: os.environ/GEMINI_API_KEY
   picker:                               # read only by gateway.py
     display_name: Gemini 2.5 Pro
-    description: Google · 1M context
+    description: Google Â· 1M context
     context_1m: true                    # only for models that really take 1M tokens
     # show: false                       # routable, but not listed in /model
 ```
@@ -87,6 +85,21 @@ Edit `config.yaml`, then restart the gateway and Claude Code. Each entry looks l
 Model IDs change often, so check the provider's model list before relying on the
 examples. To change what Opus, Sonnet and Haiku point at, or the effort level, edit
 the constants at the top of `configure.py` and run it again.
+
+## Checking models
+
+With the gateway running, run this in a second terminal:
+
+```bash
+.venv/bin/python doctor.py                    # Windows: .venv\Scripts\python.exe doctor.py
+.venv/bin/python doctor.py --model gemini-2.5-pro
+.venv/bin/python doctor.py --list-gemini      # only list the Gemini IDs your key can use
+```
+
+It sends a tiny request (16 output tokens) for every model in `config.yaml`, using
+the same ID Claude Code sends. It prints `OK` or the provider's real error. If a
+Gemini or Ollama model fails, it also lists the IDs your Gemini key or your local
+Ollama actually offer. Run it after every change to `config.yaml`.
 
 ## Local models (Ollama)
 
@@ -105,6 +118,23 @@ features (extended thinking, prompt caching) being dropped.
 
 ## Troubleshooting
 
+- **"There's an issue with the selected model (claude-gateway:â€¦). It may not exist or
+  you may not have access to it."** Claude Code shows this for any 404 and hides the
+  provider's message. The gateway terminal prints the real reason as
+  `[gateway] LiteLLM answered 404 for model 'â€¦': â€¦`. Usually the provider has retired
+  that model ID or your key can't use it. Run `doctor.py` to see which IDs work, put
+  one in `litellm_params.model` in `config.yaml`, then restart the gateway and Claude
+  Code. If the terminal instead says `Claude Code looked up 'â€¦', which config.yaml
+  doesn't list`, the picker is out of date: restart Claude Code.
+- **429 `TotalCachedContentStorageTokensPerModelFreeTier` (Gemini).** Claude Code marks
+  parts of each request for Claude's prompt caching. LiteLLM turns those markers into
+  Gemini context caching, which free-tier keys can't use. The gateway removes the
+  markers for every model that isn't routed to Claude, and logs that once per model.
+  If you still see it, your `gateway.py` is an older copy.
+- **Other 429s (rate limit / quota).** Free-tier keys have low per-minute limits, and
+  Claude Code sends large requests (its system prompt and tool list alone are tens of
+  thousands of tokens), sometimes several at once. Claude Code retries 429s by itself.
+  If they keep coming, enable billing on the key or use a smaller model.
 - **Only Opus, Sonnet and Haiku show in `/model`.** Check the gateway terminal for
   `GET /v1/models` lines. If there are none, gateway discovery isn't active in your
   Claude Code version. You can still type a model directly, for example
@@ -116,7 +146,7 @@ features (extended thinking, prompt caching) being dropped.
 - **401 errors.** `ANTHROPIC_AUTH_TOKEN` in `~/.claude/settings.json` must equal
   `LITELLM_MASTER_KEY` in `.env`. Don't also set `ANTHROPIC_API_KEY` or
   `apiKeyHelper` for Claude Code itself. The provider key belongs only in `.env`.
-- **502 "LiteLLM … not reachable".** LiteLLM crashed or is still starting; its error
+- **502 "LiteLLM â€¦ not reachable".** LiteLLM crashed or is still starting; its error
   is printed in the same terminal.
 - **Port in use.** Run `./start.sh --port 4100 --litellm-port 4101`, then
   `python configure.py --port 4100`.
@@ -142,20 +172,3 @@ timestamped `settings.json.bak-*` next to your settings.
 These are offline tests with no network and no LiteLLM. They cover the picker
 format, model-name mapping, auth, request rewriting, streaming relay and the
 settings merge.
-
-## Set the master key
-
-If `configure.py` asks you to set `LITELLM_MASTER_KEY`, generate a random key (this copies it to your clipboard):
-
-```powershell
-$key = "sk-" + [guid]::NewGuid().ToString("N") + [guid]::NewGuid().ToString("N")
-$key | Set-Clipboard
-```
-
-Open `.env` with `notepad .env` and set:
-
-```
-LITELLM_MASTER_KEY=sk-your-generated-key
-```
-
-Save the file, then run `.\setup.ps1` again. Keep the key private and do not commit `.env` to Git.

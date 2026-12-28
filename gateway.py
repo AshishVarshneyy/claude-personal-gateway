@@ -125,7 +125,58 @@ def upstream_model(requested: str) -> str:
     return model
 
 
-def rewrite_body(body: bytes, content_type: str) -> bytes:
+def model_targets(cfg: dict) -> dict[str, str]:
+    """model_name -> litellm_params.model (the provider route), first deployment wins."""
+    targets: dict[str, str] = {}
+    for entry in cfg["model_list"]:
+        targets.setdefault(str(entry["model_name"]), str((entry.get("litellm_params") or {}).get("model", "")))
+    return targets
+
+
+def supports_prompt_caching(target: str) -> bool:
+    """Claude Code's cache_control markers only make sense for Claude models
+    (anthropic/claude-*, openrouter/anthropic/claude-*, bedrock/...claude..., vertex_ai/claude-*).
+    For other providers LiteLLM turns them into the provider's own caching (for Gemini:
+    stored "context caching", which free-tier keys can't use)."""
+    return "claude" in target.lower()
+
+
+def strip_cache_control(payload: dict) -> int:
+    """Remove Anthropic prompt-caching markers from a Messages request; returns how many.
+    Only the places the Messages API allows them are touched, so a tool parameter that
+    happens to be named cache_control (inside input_schema) is left alone."""
+    removed = 0
+
+    def drop(block) -> None:
+        nonlocal removed
+        if isinstance(block, dict) and "cache_control" in block:
+            del block["cache_control"]
+            removed += 1
+
+    drop(payload)
+    if isinstance(payload.get("system"), list):
+        for block in payload["system"]:
+            drop(block)
+    if isinstance(payload.get("tools"), list):
+        for tool in payload["tools"]:
+            drop(tool)
+    if isinstance(payload.get("messages"), list):
+        for message in payload["messages"]:
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                drop(block)
+                inner = block.get("content") if isinstance(block, dict) else None
+                if isinstance(inner, list):  # tool_result blocks carry their own content list
+                    for sub in inner:
+                        drop(sub)
+    return removed
+
+
+def rewrite_body(body: bytes, content_type: str, targets: dict[str, str] | None = None) -> bytes:
+    """Map the picker ID back to the config.yaml model_name and, for models that aren't
+    Claude, remove the prompt-caching markers. Returns the body untouched if nothing changed."""
     if not body or "json" not in (content_type or "").lower():
         return body
     try:
@@ -134,10 +185,15 @@ def rewrite_body(body: bytes, content_type: str) -> bytes:
         return body
     if not isinstance(payload, dict) or not isinstance(payload.get("model"), str):
         return body
-    target = upstream_model(payload["model"])
-    if target == payload["model"]:
+    changed = False
+    name = upstream_model(payload["model"])
+    if name != payload["model"]:
+        payload["model"] = name
+        changed = True
+    if targets is not None and name in targets and not supports_prompt_caching(targets[name]):
+        changed = strip_cache_control(payload) > 0 or changed
+    if not changed:
         return body
-    payload["model"] = target
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
@@ -180,7 +236,8 @@ ERROR_HINTS = {
     403: "your provider key has no access to this model",
     404: "the provider doesn't know this model ID: fix litellm_params.model in config.yaml "
          "(run doctor.py to see the IDs your keys can use)",
-    429: "rate limit or quota reached at the provider",
+    429: "rate limit or quota reached at the provider. Free-tier keys have low limits and Claude Code "
+         "sends large, frequent requests; enabling billing on the key usually fixes it",
 }
 
 
@@ -191,6 +248,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
     server_version = "claude-personal-gateway"
     upstream = "http://127.0.0.1:4001"
     models: list[dict] = []
+    targets: dict[str, str] = {}     # model_name -> provider route, from config.yaml
+    caching_noted: set[str] = set()  # models we already logged the caching note for
     master_key = ""
     picked_model: str | None = None  # what Claude Code asked for, per request
     sent_model: str | None = None    # what was forwarded to LiteLLM
@@ -248,8 +307,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def _forward(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b""
-        body = rewrite_body(raw, self.headers.get("Content-Type", ""))
+        body = rewrite_body(raw, self.headers.get("Content-Type", ""), self.targets)
         self.picked_model, self.sent_model = body_model(raw), body_model(body)
+        target = self.targets.get(self.sent_model or "")
+        if target and not supports_prompt_caching(target) and self.sent_model not in self.caching_noted:
+            self.caching_noted.add(self.sent_model)
+            self.log_message("%s", f"{self.sent_model} ({target}): leaving out Claude prompt-caching markers "
+                                   "(not a Claude model; e.g. Gemini would turn them into paid context caching)")
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP}
         has_body = bool(body) or self.command in ("POST", "PUT", "PATCH")
         request = urllib.request.Request(
@@ -390,6 +454,7 @@ def main() -> None:
 
         GatewayHandler.upstream = upstream
         GatewayHandler.models = models
+        GatewayHandler.targets = model_targets(cfg)
         GatewayHandler.master_key = master_key
         server = ThreadingHTTPServer(("127.0.0.1", args.port), GatewayHandler)
         server.daemon_threads = True

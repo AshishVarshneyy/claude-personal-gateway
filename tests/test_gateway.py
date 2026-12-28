@@ -17,6 +17,7 @@ KIT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(KIT))
 
 import configure  # noqa: E402
+import doctor  # noqa: E402
 import gateway  # noqa: E402
 from envfile import parse_env  # noqa: E402
 
@@ -130,10 +131,10 @@ class PickerTests(unittest.TestCase):
         self.assertIn("picker", SAMPLE["model_list"][0])  # original untouched
 
     def test_rewrite_body(self):
-        body = json.dumps({"model": "claude-gateway:gemini-2.5-pro[1m]", "messages": [{"content": "héllo"}]}).encode()
+        body = json.dumps({"model": "claude-gateway:gemini-2.5-pro[1m]", "messages": [{"content": "hÃ©llo"}]}).encode()
         out = json.loads(gateway.rewrite_body(body, "application/json"))
         self.assertEqual(out["model"], "gemini-2.5-pro")
-        self.assertEqual(out["messages"][0]["content"], "héllo")
+        self.assertEqual(out["messages"][0]["content"], "hÃ©llo")
         unchanged = json.dumps({"model": "claude-opus-5-5"}).encode()
         self.assertIs(gateway.rewrite_body(unchanged, "application/json"), unchanged)
         self.assertEqual(gateway.rewrite_body(b"not json", "application/json"), b"not json")
@@ -260,6 +261,219 @@ class HandlerTests(unittest.TestCase):
         self.assertEqual(status, 502)
         self.assertEqual(json.loads(body)["error"]["type"], "api_error")
 
+    def test_upstream_404_is_logged_with_reason_and_passed_through(self):
+        # Shape of the error LiteLLM returns when Google doesn't know the model ID.
+        err = json.dumps({"error": {"message": "litellm.NotFoundError: GeminiException - "
+                                               "models/gemini-2.5-pro is not found for API version v1beta",
+                                    "type": None, "param": None, "code": "404"}}).encode()
+
+        class FakeOpener:
+            def open(self, request, timeout=None):
+                return FakeResponse(404, {"Content-Type": "application/json",
+                                          "Transfer-Encoding": "chunked"}, [err[:40], err[40:]])
+
+        gateway.OPENER = FakeOpener()
+        logged = []
+        body = json.dumps({"model": "claude-gateway:gemini-2.5-pro[1m]", "stream": True}).encode()
+        h = make_handler("POST", "/v1/messages?beta=true", body=body,
+                         headers={"Content-Type": "application/json", "Authorization": "Bearer sk-test"})
+        h.log_message = lambda fmt, *a: logged.append(fmt % a)
+        h.do_POST()
+
+        status, hdrs, out = parse_raw_response(h.wfile.getvalue())
+        self.assertEqual((status, out), (404, err))           # Claude Code still gets the real error
+        self.assertEqual(int(hdrs["content-length"]), len(err))
+        self.assertNotIn("transfer-encoding", hdrs)
+        line = next(l for l in logged if l.startswith("LiteLLM answered 404"))
+        self.assertIn("'gemini-2.5-pro'", line)
+        self.assertIn("picked as 'claude-gateway:gemini-2.5-pro[1m]'", line)
+        self.assertIn("models/gemini-2.5-pro is not found", line)
+        self.assertTrue(any("doctor.py" in l for l in logged))
+
+    def test_unknown_model_lookup_is_logged(self):
+        logged = []
+        h = make_handler(path="/v1/models/claude-gateway:nope", headers={"Authorization": "Bearer sk-test"})
+        h.log_message = lambda fmt, *a: logged.append(fmt % a)
+        h.do_GET()
+        self.assertEqual(parse_raw_response(h.wfile.getvalue())[0], 404)
+        self.assertTrue(any("claude-gateway:nope" in l for l in logged))
+
+
+def claude_code_style_request(model: str) -> dict:
+    """Where Claude Code puts cache_control markers in a Messages request."""
+    eph = {"type": "ephemeral"}
+    return {
+        "model": model,
+        "max_tokens": 32000,
+        "stream": True,
+        "system": [{"type": "text", "text": "You are Claude Code.", "cache_control": eph},
+                   {"type": "text", "text": "env info"}],
+        "tools": [
+            {"name": "Bash", "description": "run", "cache_control": eph,
+             "input_schema": {"type": "object", "properties": {
+                 "cache_control": {"type": "string"},   # a parameter that happens to share the name
+                 "command": {"type": "string"}}}},
+            {"name": "Read", "description": "read", "input_schema": {"type": "object"}},
+        ],
+        "messages": [
+            {"role": "user", "content": "plain string content"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "cache_control": eph,
+                 "content": [{"type": "text", "text": "out", "cache_control": eph}]},
+                {"type": "text", "text": "next", "cache_control": eph},
+            ]},
+        ],
+    }
+
+
+def cache_marker_count(payload) -> int:
+    """cache_control keys anywhere, except as a tool parameter name."""
+    if isinstance(payload, list):
+        return sum(cache_marker_count(x) for x in payload)
+    if not isinstance(payload, dict):
+        return 0
+    return sum((k == "cache_control") + (0 if k == "input_schema" else cache_marker_count(v))
+               for k, v in payload.items())
+
+
+class PromptCachingTests(unittest.TestCase):
+    TARGETS = {
+        "gemini-3.1-pro-preview": "gemini/gemini-3.1-pro-preview",
+        "claude-sonnet-5-5": "anthropic/claude-sonnet-5-5",
+        "claude-sonnet-alias": "gemini/gemini-2.5-pro",          # Claude-looking name routed to Gemini
+        "or-claude": "openrouter/anthropic/claude-sonnet-5-5",
+    }
+
+    def rewrite(self, model):
+        body = json.dumps(claude_code_style_request(model)).encode()
+        return json.loads(gateway.rewrite_body(body, "application/json", self.TARGETS))
+
+    def test_supports_prompt_caching(self):
+        self.assertTrue(gateway.supports_prompt_caching("anthropic/claude-opus-5-5"))
+        self.assertTrue(gateway.supports_prompt_caching("openrouter/anthropic/claude-sonnet-5-5"))
+        self.assertTrue(gateway.supports_prompt_caching("bedrock/us.anthropic.claude-sonnet-5-5"))
+        self.assertFalse(gateway.supports_prompt_caching("gemini/gemini-3.1-pro-preview"))
+        self.assertFalse(gateway.supports_prompt_caching("ollama_chat/qwen3-coder:30b"))
+
+    def test_markers_removed_for_gemini(self):
+        self.assertEqual(cache_marker_count(claude_code_style_request("x")), 5)
+        out = self.rewrite("claude-gateway:gemini-3.1-pro-preview[1m]")
+        self.assertEqual(out["model"], "gemini-3.1-pro-preview")
+        self.assertEqual(cache_marker_count(out), 0)
+        # everything else is untouched
+        self.assertIn("cache_control", out["tools"][0]["input_schema"]["properties"])
+        self.assertEqual(out["system"][0]["text"], "You are Claude Code.")
+        self.assertEqual(out["messages"][2]["content"][0]["content"][0]["text"], "out")
+        self.assertEqual(out["messages"][0]["content"], "plain string content")
+        self.assertEqual(out["max_tokens"], 32000)
+
+    def test_routing_decides_not_the_name(self):
+        self.assertEqual(cache_marker_count(self.rewrite("claude-sonnet-alias")), 0)
+
+    def test_markers_kept_for_claude(self):
+        self.assertEqual(cache_marker_count(self.rewrite("claude-sonnet-5-5[1m]")), 5)
+        self.assertEqual(cache_marker_count(self.rewrite("or-claude")), 5)
+
+    def test_unknown_model_left_alone(self):
+        body = json.dumps(claude_code_style_request("not-in-config")).encode()
+        self.assertIs(gateway.rewrite_body(body, "application/json", self.TARGETS), body)
+
+    def test_top_level_marker_removed(self):
+        req = {"model": "gemini-3.1-pro-preview", "cache_control": {"type": "ephemeral"}, "messages": []}
+        self.assertEqual(gateway.strip_cache_control(req), 1)
+        self.assertNotIn("cache_control", req)
+
+    def test_model_targets(self):
+        self.assertEqual(gateway.model_targets(SAMPLE)["gemini-2.5-pro"], "gemini/gemini-2.5-pro")  # first wins
+        self.assertEqual(gateway.model_targets(SAMPLE)["claude-opus-5-5"], "anthropic/claude-opus-5-5")
+
+    def test_handler_strips_and_notes_once(self):
+        seen = []
+
+        class FakeOpener:
+            def open(self, request, timeout=None):
+                seen.append(json.loads(request.data))
+                return FakeResponse(200, {"Content-Type": "application/json", "Content-Length": "2"}, [b"{}"])
+
+        old = (gateway.OPENER, gateway.GatewayHandler.targets, gateway.GatewayHandler.caching_noted)
+        gateway.OPENER = FakeOpener()
+        gateway.GatewayHandler.targets, gateway.GatewayHandler.caching_noted = dict(self.TARGETS), set()
+        try:
+            logged = []
+            for _ in range(2):
+                body = json.dumps(claude_code_style_request("claude-gateway:gemini-3.1-pro-preview[1m]")).encode()
+                h = make_handler("POST", "/v1/messages", body=body, headers={"Content-Type": "application/json"})
+                h.log_message = lambda fmt, *a: logged.append(fmt % a)
+                h.do_POST()
+        finally:
+            gateway.OPENER, gateway.GatewayHandler.targets, gateway.GatewayHandler.caching_noted = old
+        self.assertEqual([cache_marker_count(b) for b in seen], [0, 0])
+        self.assertEqual(sum("prompt-caching" in l for l in logged), 1)
+
+
+class ErrorParsingTests(unittest.TestCase):
+    def test_error_summary_formats(self):
+        cases = [
+            (b'{"type":"error","error":{"type":"not_found_error","message":"model: x"}}', "model: x"),
+            (b'{"error":{"message":"litellm.NotFoundError: gone","code":"404"}}', "litellm.NotFoundError: gone"),
+            (b'{"error":"plain string"}', "plain string"),
+            (b'{"detail":"Not Found"}', "Not Found"),
+            (b"<html>Bad Gateway</html>", "<html>Bad Gateway</html>"),
+            (b"", ""),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(gateway.error_summary(raw), expected, raw)
+
+    def test_body_model(self):
+        self.assertEqual(gateway.body_model(b'{"model":"m"}'), "m")
+        self.assertIsNone(gateway.body_model(b'{"model":1}'))
+        self.assertIsNone(gateway.body_model(b"nope"))
+        self.assertIsNone(gateway.body_model(b""))
+        self.assertIsNone(gateway.body_model(b"[1]"))
+
+
+class DoctorTests(unittest.TestCase):
+    def setUp(self):
+        self._opener = gateway.OPENER
+
+    def tearDown(self):
+        gateway.OPENER = self._opener
+
+    def test_models_to_check_uses_claude_code_ids(self):
+        checks = {m["name"]: m for m in doctor.models_to_check(SAMPLE)}
+        self.assertEqual(len(checks), 4)  # duplicate gemini deployment counted once
+        self.assertEqual(checks["claude-opus-5-5"]["send_as"], "claude-opus-5-5")  # hidden: plain name
+        self.assertEqual(checks["gemini-2.5-pro"]["send_as"], "claude-gateway:gemini-2.5-pro[1m]")
+        self.assertEqual(checks["gemini-2.5-pro"]["target"], "gemini/gemini-2.5-pro")
+
+    def test_ping_reports_provider_error(self):
+        seen = {}
+
+        class FakeOpener:
+            def open(self, request, timeout=None):
+                seen["body"] = json.loads(request.data)
+                seen["auth"] = request.get_header("Authorization")
+                raise gateway.urllib.error.HTTPError(
+                    request.full_url, 404, "Not Found", headers_from({}),
+                    io.BytesIO(b'{"error":{"message":"models/gemini-2.5-pro is not found"}}'))
+
+        gateway.OPENER = FakeOpener()
+        ok, detail = doctor.ping(4000, "sk-test", "claude-gateway:gemini-2.5-pro[1m]")
+        self.assertFalse(ok)
+        self.assertEqual(detail, "HTTP 404: models/gemini-2.5-pro is not found")
+        self.assertEqual(seen["body"]["model"], "claude-gateway:gemini-2.5-pro[1m]")
+        self.assertEqual(seen["body"]["max_tokens"], 16)
+        self.assertEqual(seen["auth"], "Bearer sk-test")
+
+    def test_ping_ok(self):
+        class FakeOpener:
+            def open(self, request, timeout=None):
+                return FakeResponse(200, {"Content-Type": "application/json"}, [b"{}"])
+
+        gateway.OPENER = FakeOpener()
+        self.assertEqual(doctor.ping(4000, "k", "claude-opus-5-5"), (True, "HTTP 200"))
+
 
 class ConfigureTests(unittest.TestCase):
     def test_apply_keeps_unrelated_settings(self):
@@ -286,8 +500,8 @@ class ConfigureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "settings.json"
             path.write_text('{"keep": 1}', encoding="utf-8")
-            configure.write_settings(path, {"keep": 1, "new": "·"})
-            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"keep": 1, "new": "·"})
+            configure.write_settings(path, {"keep": 1, "new": "Â·"})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"keep": 1, "new": "Â·"})
             self.assertEqual(len(list(Path(tmp).glob("settings.json.bak-*"))), 1)
 
     def test_settings_path_respects_config_dir(self):
